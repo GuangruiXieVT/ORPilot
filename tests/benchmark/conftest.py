@@ -135,6 +135,31 @@ def save_dir(request) -> Path | None:
 
 
 @pytest.fixture(scope="session")
+def embed_api_key() -> str | None:
+    """Return the OpenAI embedding API key from orpilot.toml or env, or None if absent.
+
+    Used by the IR builder RAG retrieval step.  When None, RAG is silently skipped.
+    """
+    from orpilot.config import load_project_config
+
+    cfg = load_project_config()
+    return (
+        cfg.get("embed_api_key")
+        or os.getenv("ORPILOT_EMBED_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+    )
+
+
+@pytest.fixture(scope="session")
+def embed_model() -> str | None:
+    """Return the embedding model name from orpilot.toml, or None to use the default."""
+    from orpilot.config import load_project_config
+
+    cfg = load_project_config()
+    return cfg.get("embed_model")
+
+
+@pytest.fixture(scope="session")
 def llm_fixture(temperature):
     """Return an LLM instance configured from orpilot.toml / env vars, else skip."""
     from orpilot.config import load_project_config
@@ -161,4 +186,8 @@ def llm_fixture(temperature):
     if not api_key:
         pytest.skip("No LLM API key available (set ANTHROPIC_API_KEY, OPENAI_API_KEY, or api_key in orpilot.toml)")
 
-    return get_llm(LLMConfig(provider=provider, model=model, api_key=api_key, base_url=base_url, temperature=temperature))
+    return get_llm(LLMConfig(
+        provider=provider, model=model, api_key=api_key, base_url=base_url,
+        temperature=temperature,
+        max_tokens=int(cfg.get("max_tokens", LLMConfig().max_tokens)),
+    ))

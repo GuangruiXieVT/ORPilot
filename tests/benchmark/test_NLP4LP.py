@@ -40,6 +40,35 @@ def test_NLP4LP_sample(llm_fixture, save_dir, generate_ir, start, limit, solver)
     Pass --generate-ir to also produce a solver-agnostic IR blueprint after
     each successful solve (or set generate_ir=true in orpilot.toml).
     """
+    _run_nlp4lp(llm_fixture, save_dir, start, limit, solver, generate_ir=generate_ir)
+
+
+@pytest.mark.llm
+@pytest.mark.NLP4LP
+def test_NLP4LP_direct_validated(llm_fixture, save_dir, start, limit, solver):
+    """Run direct generation with solution validation; supports --start and --limit.
+
+    Requires HF_TOKEN or HUGGING_FACE_HUB_TOKEN for dataset access.
+    """
+    _run_nlp4lp(llm_fixture, save_dir, start, limit, solver, validated=True)
+
+
+@pytest.mark.llm
+@pytest.mark.NLP4LP
+def test_nlp4lp_ir_rag_comparison(
+    llm_fixture, save_dir, start, limit, solver, embed_api_key, embed_model, temperature,
+):
+    """Reproduce the same direct solution from IR with RAG off and on."""
+    from tests.benchmark.ir_rag_suite import run_ir_rag_suite
+
+    run_ir_rag_suite(
+        _load_nlp4lp(start, limit), llm_fixture, dataset="udell-lab/NLP4LP",
+        save_dir=save_dir, solver=solver, embed_api_key=embed_api_key,
+        embed_model=embed_model, temperature=temperature,
+    )
+
+
+def _load_nlp4lp(start, limit):
     pytest.importorskip("datasets", reason="pip install 'orpilot[hf]' to run NLP4LP tests")
 
     hf_token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
@@ -51,7 +80,11 @@ def test_NLP4LP_sample(llm_fixture, save_dir, generate_ir, start, limit, solver)
 
     from orpilot.benchmark.loader_hf import load_nlp4lp_cases
 
-    cases = load_nlp4lp_cases(token=hf_token, offset=start, limit=limit)
+    return load_nlp4lp_cases(token=hf_token, offset=start, limit=limit)
+
+
+def _run_nlp4lp(llm_fixture, save_dir, start, limit, solver, *, generate_ir=False, validated=False):
+    cases = _load_nlp4lp(start, limit)
     assert cases, "No solvable cases loaded from udell-lab/NLP4LP (all rows were infeasible/non-numeric)"
 
     runner = BenchmarkRunner(timeout=180)
@@ -60,7 +93,7 @@ def test_NLP4LP_sample(llm_fixture, save_dir, generate_ir, start, limit, solver)
     solve_times: list[float] = []
     results: list = []
 
-    mode_label = "direct+ir" if generate_ir else "direct"
+    mode_label = "direct_validated" if validated else ("direct+ir" if generate_ir else "direct")
     log.info("Running %d NLP4LP cases (mode=%s, limit=%s)", len(cases), mode_label, limit)
     suite_start = time.monotonic()
     for i, case in enumerate(cases, 1):
@@ -69,7 +102,10 @@ def test_NLP4LP_sample(llm_fixture, save_dir, generate_ir, start, limit, solver)
         if hasattr(llm_fixture, "reset_usage"):
             llm_fixture.reset_usage()
 
-        result = runner.run_direct_pipeline(case, llm_fixture, solver=solver, generate_ir=generate_ir)
+        if validated:
+            result = runner.run_direct_pipeline_validated(case, llm_fixture, solver=solver)
+        else:
+            result = runner.run_direct_pipeline(case, llm_fixture, solver=solver, generate_ir=generate_ir)
 
         if hasattr(llm_fixture, "get_usage"):
             usage = llm_fixture.get_usage()
@@ -136,9 +172,22 @@ def test_NLP4LP_sample(llm_fixture, save_dir, generate_ir, start, limit, solver)
                 for r in results
             },
         }
-        (save_dir / "metrics.json").write_text(
+        if validated:
+            aggregate["mode"] = "direct_pipeline_validated"
+            for r in results:
+                aggregate["cases"][r.case_name].update({
+                    "expected_objective": r.expected_objective,
+                    "objective_value": r.objective_value,
+                    "error": r.error,
+                    "validation_attempts": r.validation_attempts,
+                    "first_validated_objective": r.first_validated_objective,
+                    "code_gen_retries": r.code_gen_retries,
+                    "validator_inconclusive": r.validator_inconclusive,
+                })
+        metrics_name = "metrics_direct_validated.json" if validated else "metrics.json"
+        (save_dir / metrics_name).write_text(
             json.dumps(aggregate, indent=2), encoding="utf-8"
         )
-        log.info("  Wrote aggregate metrics to %s/metrics.json", save_dir)
+        log.info("  Wrote aggregate metrics to %s/%s", save_dir, metrics_name)
 
     assert not failures, f"{len(failures)}/{total} NLP4LP cases failed:\n" + "\n".join(failures)

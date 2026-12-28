@@ -39,6 +39,7 @@ class WorkflowState(TypedDict, total=False):
 
     # Workflow control
     current_node: str
+    mode: str
     solver_name: str
     retry_count: int
     max_retries: int
@@ -73,6 +74,16 @@ class WorkflowState(TypedDict, total=False):
 
     # When True: save data.json to output_dir for portability (run model on another machine)
     save_data: bool
+
+    # API key and model for OpenAI embedding (used by RAG retrieval)
+    embed_api_key: str | None
+    embed_model: str | None
+
+    # Explicit RAG switch. Omission preserves the existing enabled behavior.
+    rag_enabled: bool
+
+    # How many times the solution validator has routed back to ir_builder
+    validation_attempts: int
 
     # Observability: per-node token counts and latency (accumulated by graph.py instrumentation)
     metrics: dict

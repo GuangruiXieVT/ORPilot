@@ -13,6 +13,72 @@ from orpilot.workflow.state import WorkflowState
 
 _MAX_ITERATIONS = 12
 
+
+def _build_rag_context(
+    problem,
+    llm=None,
+    csv_schemas: dict | None = None,
+    embed_api_key: str | None = None,
+    embed_model: str | None = None,
+) -> str:
+    """Return a formatted reference-examples block for the prompt, or empty string."""
+    try:
+        from orpilot.rag import get_retriever
+        from orpilot.rag.embedder import get_embedder
+    except ImportError:
+        return ""
+
+    retriever = get_retriever()
+    if retriever is None:
+        return ""
+
+    p = problem
+    query_parts = []
+    if getattr(p, "title", None):
+        query_parts.append(f"Title: {p.title}")
+    if getattr(p, "description", None):
+        query_parts.append(f"Description: {p.description}")
+    if getattr(p, "objective", None):
+        query_parts.append(f"Objective: {p.objective}")
+    if getattr(p, "objective_description", None):
+        query_parts.append(f"Objective description: {p.objective_description}")
+    if getattr(p, "decision_variables", None):
+        query_parts.append("Decision variables: " + "; ".join(p.decision_variables))
+    if getattr(p, "parameters", None):
+        query_parts.append("Parameters: " + "; ".join(p.parameters))
+    if getattr(p, "constraints", None):
+        descs = [
+            c.get("description", str(c)) if isinstance(c, dict) else str(c)
+            for c in p.constraints
+        ]
+        query_parts.append("Constraints: " + "; ".join(descs))
+    query_text = "\n".join(query_parts)
+
+    problem_dict = {
+        "title": getattr(p, "title", ""),
+        "description": getattr(p, "description", ""),
+        "objective": getattr(p, "objective", ""),
+        "objective_description": getattr(p, "objective_description", ""),
+        "decision_variables": getattr(p, "decision_variables", []),
+        "parameters": getattr(p, "parameters", []),
+        "constraints": getattr(p, "constraints", []),
+    }
+
+    if llm is not None:
+        from orpilot.rag.pattern_classifier import classify_patterns
+        q_patterns = classify_patterns(problem_dict, llm, csv_schemas)
+    else:
+        from orpilot.rag.structural import detect_modeling_patterns
+        q_patterns = detect_modeling_patterns(problem_dict)
+
+    from orpilot.rag.embedder import _DEFAULT_MODEL
+    embedder = get_embedder(model=embed_model or _DEFAULT_MODEL, api_key=embed_api_key)
+    examples = retriever.retrieve(query_text, embedder=embedder, modeling_patterns=q_patterns)
+    if examples:
+        titles = [ex.get("problem_title") or ex["name"] for ex in examples]
+        print(f"[RAG] Retrieved {len(examples)} examples: {', '.join(titles)}")
+    return retriever.format_for_prompt(examples)
+
 _TOOLS = [
     ToolDefinition(
         name="submit_ir",
@@ -127,6 +193,11 @@ def _check_hardcoded_indices(ir_dict: dict, csv_schemas: dict) -> list[str]:
 
 def _exec_submit_ir(ir_dict: dict) -> str | None:
     """Validate ir_dict. Returns None on success, error string on failure."""
+    if not isinstance(ir_dict, dict):
+        return (
+            "Rejected: ir must be a JSON object, not a string, list, or null. "
+            "Call submit_ir again with the IR object directly; do not JSON-encode it as a string."
+        )
     if "_parse_error" in ir_dict:
         return ir_dict["_parse_error"]
     if not ir_dict.get("variables"):
@@ -157,8 +228,48 @@ def _build_csv_schemas(user_data) -> dict:
                     v = str(row[col]) if col in row else ""
                     seen[v] = None
                 distinct[col] = list(seen.keys())[:30]
-            csv_schemas[stem] = {"columns": col_names, "distinct_values": distinct}
+            csv_schemas[stem] = {
+                "columns": {c.name: c.dtype for c in spec.columns},
+                "sample": rows[0] if rows else {},
+                "optional": spec.optional,
+                "distinct_values": distinct,
+                "row_count": len(rows),
+            }
     return csv_schemas
+
+
+def _build_on_demand_user_content(
+    user_payload: dict,
+    generated_code: str,
+    rag_block: str = "",
+) -> str:
+    """Build the on-demand IR prompt, where working solver code is authoritative."""
+    code_block = f"```python\n{generated_code}\n```" if generated_code else ""
+    rag_section = ""
+    if rag_block:
+        rag_section = (
+            "## Retrieved IR Pattern References\n\n"
+            "These retrieved examples are secondary references for IR idioms only. "
+            "Use them to choose canonical ORPilot IR patterns when they match the "
+            "current problem and working code. Do not copy constraints, variables, "
+            "or assumptions that are not present in the problem or solver code.\n\n"
+            f"{rag_block}\n\n"
+        )
+
+    return (
+        "## On-Demand IR Generation From Working Solver Code\n\n"
+        "The Python solver code below already solves this problem correctly. "
+        "Treat that code and the current problem definition as the authoritative "
+        "sources for sets, variables, parameters, constraints, and objective direction.\n\n"
+        f"{rag_section}"
+        "## Problem And Data Schema\n\n"
+        f"{json.dumps(user_payload)}\n\n"
+        "## Working Python Solver Code\n\n"
+        f"{code_block}\n\n"
+        "Generate a solver-agnostic ORPilot IR. Extract the abstract model structure; "
+        "do not transliterate solver-specific syntax such as PuLP lpSum or LpVariable. "
+        "Call submit_ir with the completed IR."
+    )
 
 
 def _run_tool_loop(
@@ -239,6 +350,20 @@ def ir_builder_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
 
     system = ir_builder_prompts.SYSTEM_PROMPT + "\n\n" + _TOOL_INSTRUCTIONS
 
+    # Retrieve similar examples on the first attempt only — prepend to user turn to
+    # keep the system prompt stable (better for Anthropic prompt caching).
+    embed_api_key = state.get("embed_api_key")
+    embed_model = state.get("embed_model")
+    rag_block = _build_rag_context(
+        problem,
+        llm=llm,
+        csv_schemas=csv_schemas,
+        embed_api_key=embed_api_key,
+        embed_model=embed_model,
+    ) if state.get("rag_enabled", True) and not error_context else ""
+    base_payload = json.dumps(user_payload)
+    user_prefix = rag_block + "\n\n" if rag_block else ""
+
     if error_context and existing_ir:
         code_block = f"\nCompiled code:\n```python\n{generated_code}\n```" if generated_code else ""
         messages = [
@@ -246,7 +371,7 @@ def ir_builder_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
             {
                 "role": "user",
                 "content": (
-                    json.dumps(user_payload) + "\n\n"
+                    base_payload + "\n\n"
                     f"Your previous IR attempt:\n```json\n{json.dumps(existing_ir, indent=2)}\n```\n\n"
                     f"Running it produced this error:\n{error_context}{code_block}\n\n"
                     "Identify the root cause in the IR and call submit_ir with the corrected version."
@@ -259,7 +384,7 @@ def ir_builder_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
             {
                 "role": "user",
                 "content": (
-                    json.dumps(user_payload) + "\n\n"
+                    base_payload + "\n\n"
                     f"Warning: parameter computation failed and some derived CSVs "
                     f"may not be available:\n{error_context}\n\n"
                     "If a required CSV is missing, set source to null."
@@ -269,7 +394,7 @@ def ir_builder_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
     else:
         messages = [
             {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps(user_payload)},
+            {"role": "user", "content": user_prefix + base_payload},
         ]
 
     ir_dict, unsupported, failure = _run_tool_loop(llm, messages, csv_schemas)
@@ -296,13 +421,28 @@ def ir_builder_on_demand_node(state: WorkflowState, llm: BaseLLM) -> WorkflowSta
     if csv_schemas:
         user_payload["csv_schemas"] = csv_schemas
 
+    embed_api_key = state.get("embed_api_key")
+    embed_model = state.get("embed_model")
+    rag_block = _build_rag_context(
+        problem,
+        llm=llm,
+        csv_schemas=csv_schemas,
+        embed_api_key=embed_api_key,
+        embed_model=embed_model,
+    ) if state.get("rag_enabled", True) else ""
+    user_content = _build_on_demand_user_content(
+        user_payload=user_payload,
+        generated_code=generated_code,
+        rag_block=rag_block,
+    )
+
     code_block = f"```python\n{generated_code}\n```" if generated_code else ""
     system = ir_builder_prompts.SYSTEM_PROMPT + "\n\n" + _TOOL_INSTRUCTIONS
     messages = [
         {"role": "system", "content": system},
         {
             "role": "user",
-            "content": (
+            "content": user_content or (
                 json.dumps(user_payload) + "\n\n"
                 "The following Python solver code already solves this problem correctly. "
                 "Use it as a structural reference (sets, variables, parameters, constraints, "

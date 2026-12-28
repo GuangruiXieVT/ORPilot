@@ -70,7 +70,7 @@ class AnthropicLLM(BaseLLM):
         def _call():
             response = self._client.messages.create(**kwargs)
             self._add_usage(response.usage.input_tokens, response.usage.output_tokens)
-            return response.content[0].text
+            return "".join(block.text for block in response.content if block.type == "text")
 
         return self._retry(_call, self._max_retries, self._timeout_exceptions, self._rate_limit_exceptions)
 
