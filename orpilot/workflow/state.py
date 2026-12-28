@@ -79,6 +79,9 @@ class WorkflowState(TypedDict, total=False):
     embed_api_key: str | None
     embed_model: str | None
 
+    # Explicit RAG switch. Omission preserves the existing enabled behavior.
+    rag_enabled: bool
+
     # How many times the solution validator has routed back to ir_builder
     validation_attempts: int
 

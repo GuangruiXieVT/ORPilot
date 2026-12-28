@@ -28,8 +28,14 @@ def after_param_computation(state: WorkflowState) -> str:
 
 
 def after_direct_code_gen(state: WorkflowState) -> str:
-    """Route after direct code gen: solver_runner on success, reporter on hard failure."""
+    """Route after direct code gen: solver_runner on success, retry or reporter on failure."""
     if state.get("current_node") == "reporter":
+        return "reporter"
+    if state.get("error_context") and not state.get("generated_code"):
+        retry_count = state.get("retry_count", 0)
+        max_retries = state.get("max_retries", 3)
+        if retry_count < max_retries:
+            return "direct_code_gen"
         return "reporter"
     return "solver_runner"
 

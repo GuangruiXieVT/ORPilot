@@ -7,7 +7,7 @@ import time
 import tempfile
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from orpilot.benchmark.case import BenchmarkCase, BenchmarkResult
 from orpilot.benchmark.ingestor import TextIngestor
@@ -317,12 +317,14 @@ class BenchmarkRunner:
         solver: str = "pulp",
         max_retries: int = 5,
         generate_ir: bool = False,
+        after_direct_solve: Callable[[WorkflowState], None] | None = None,
     ) -> BenchmarkResult:
         """Generate solver code directly with LLM from pre-extracted tables and run it.
 
         Retries up to *max_retries* times when execution fails, feeding the
         error back to the LLM for correction.
         If *generate_ir* is True, generates an IR blueprint after a successful solve.
+        after_direct_solve receives the solved state before temporary CSVs are removed.
         """
         start = time.monotonic()
 
@@ -389,7 +391,10 @@ class BenchmarkRunner:
 
                 code = state.get("generated_code", "")
                 if not code:
-                    err = "Direct code gen returned no code"
+                    err = state.get("error_context") or "Direct code gen returned no code"
+                    if attempt < max_retries and state.get("error_context"):
+                        state = {**state, "retry_count": attempt + 1}
+                        continue
                     break
 
                 # Execute and check result
@@ -432,6 +437,14 @@ class BenchmarkRunner:
                         "retry_count": attempt + 1,
                     }
 
+            # Run paired IR experiments while original and derived CSVs still exist.
+            if after_direct_solve is not None and status in ("optimal", "feasible") and code:
+                after_direct_solve({
+                    **state,
+                    "generated_code": code,
+                    "solution": _build_solution_result(exec_result, status, obj),
+                })
+
         # Optionally generate IR blueprint after a successful solve
         ir_model = None
         if generate_ir and status in ("optimal", "feasible") and code:
@@ -464,6 +477,7 @@ class BenchmarkRunner:
         llm: BaseLLM,
         solver: str = "pulp",
         generate_ir: bool = False,
+        after_direct_solve: Callable[[WorkflowState], None] | None = None,
     ) -> BenchmarkResult:
         """Ingest text with LLM to extract tables, then generate solver code directly.
 
@@ -503,6 +517,7 @@ class BenchmarkRunner:
             llm=llm,
             solver=solver,
             generate_ir=generate_ir,
+            after_direct_solve=after_direct_solve,
         )
         result.solve_time = time.monotonic() - start
         result.mode = "direct_pipeline"
@@ -610,7 +625,10 @@ class BenchmarkRunner:
 
                 code = state.get("generated_code", "")
                 if not code:
-                    err = "Direct code gen returned no code"
+                    err = state.get("error_context") or "Direct code gen returned no code"
+                    if attempt < max_retries and state.get("error_context"):
+                        state = {**state, "retry_count": attempt + 1}
+                        continue
                     break
 
                 exec_result = CodeExecutor(timeout=self.timeout).execute(code, data)

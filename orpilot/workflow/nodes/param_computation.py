@@ -98,7 +98,7 @@ def param_computation_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
 
         if not response.is_tool_use:
             # LLM returned text without calling a tool — nudge it
-            messages.append({"role": "assistant", "content": response.text or ""})
+            messages = llm.extend_messages(messages, response, {})
             messages.append({
                 "role": "user",
                 "content": (

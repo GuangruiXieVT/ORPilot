@@ -16,8 +16,9 @@ from orpilot.prompts import solution_validator as sv_prompts
 from orpilot.workflow.state import WorkflowState
 
 _VALIDATION_MARKER = "__ORPILOT_VALIDATION__:"
-_SCRIPT_TIMEOUT = 30
+_SCRIPT_TIMEOUT = 60
 _OBJ_REL_TOL = 0.01  # 1% relative tolerance for objective mismatch
+_OBJ_ABS_TOL = 1e-4  # Absolute tolerance when the reported objective is zero
 
 
 def _decode_variable_groups(solution: SolutionResult) -> dict[str, list[dict]]:
@@ -162,20 +163,29 @@ def _execute_script(script: str, data_bundle: dict) -> dict | None:
 def _check_result(result: dict, reported_obj: float | None) -> str | None:
     """Return a structured error message if validation failed, None if passed."""
     computed = result.get("computed_obj")
-    reported = result.get("reported_obj") or reported_obj
+    reported = result.get("reported_obj")
+    if reported is None:
+        reported = reported_obj
     violations = result.get("violations") or []
     notes = result.get("notes") or ""
     terms = result.get("terms") or {}
 
     issues: list[str] = []
 
-    if computed is not None and reported is not None and reported != 0:
-        rel_diff = abs(computed - reported) / abs(reported)
-        if rel_diff > _OBJ_REL_TOL:
+    if computed is not None and reported is not None:
+        if reported == 0:
+            discrepancy = abs(computed - reported)
+            tolerance = _OBJ_ABS_TOL
+            detail = f"absolute difference={discrepancy:.6g}, tolerance={tolerance:.6g}"
+        else:
+            discrepancy = abs(computed - reported) / abs(reported)
+            tolerance = _OBJ_REL_TOL
             pct = (computed - reported) / abs(reported) * 100
+            detail = f"{pct:+.1f}%"
+        if discrepancy > tolerance:
             terms_str = "\n    ".join(f"{k}: {v:.6g}" for k, v in terms.items())
             issues.append(
-                f"Objective mismatch: computed={computed:.6g}, reported={reported:.6g} ({pct:+.1f}%)\n"
+                f"Objective mismatch: computed={computed:.6g}, reported={reported:.6g} ({detail})\n"
                 f"  Term breakdown:\n    {terms_str}"
             )
 
@@ -229,9 +239,9 @@ def solution_validator_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState
         {"role": "user", "content": user_msg},
     ]
 
-    # Generate script; allow one retry on execution error
+    # Generate script; allow two retries on execution error
     result: dict | None = None
-    for attempt in range(2):
+    for attempt in range(3):
         script = llm.chat(messages)
         exec_result = _execute_script(script, data_bundle)
 
@@ -239,7 +249,7 @@ def solution_validator_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState
             result = exec_result
             break
 
-        if attempt == 0:
+        if attempt < 2:
             print(f"[Validator] Script error (attempt {attempt+1}): {exec_result['error'][:200]}")
             messages = messages + [
                 {"role": "assistant", "content": script},

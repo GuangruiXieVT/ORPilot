@@ -11,6 +11,7 @@ from orpilot.prompts.direct_code_gen import build_system_prompt
 from orpilot.workflow.state import WorkflowState
 
 _INSTRUCTIONS = "\nReturn the complete Python solver code as plain text (no markdown fences)."
+_PREVIEW_CHARS = 1200
 
 
 def _strip_fences(text: str) -> str:
@@ -19,6 +20,14 @@ def _strip_fences(text: str) -> str:
     if match:
         return match.group(1).strip()
     return text.strip()
+
+
+def _preview(text: str) -> str:
+    """Return a compact response preview suitable for retry feedback."""
+    cleaned = text.strip()
+    if len(cleaned) <= _PREVIEW_CHARS:
+        return cleaned
+    return cleaned[:_PREVIEW_CHARS] + "\n...[truncated]..."
 
 
 def direct_code_gen_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
@@ -64,19 +73,26 @@ def direct_code_gen_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
     error_context = state.get("error_context")
     existing_code = state.get("generated_code", "")
 
-    if error_context and existing_code:
+    if error_context:
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps(user_payload)},
-            {"role": "assistant", "content": existing_code},
+        ]
+        if existing_code:
+            messages.append({"role": "assistant", "content": existing_code})
+        messages.append(
             {
                 "role": "user",
                 "content": (
-                    f"The code failed with the following error:\n\n{error_context}\n\n"
-                    "Fix the code. Return corrected Python only — no markdown fences."
+                    f"The previous solver code response failed with the following error:\n\n"
+                    f"{error_context}\n\n"
+                    "Return a complete Python implementation containing exactly one "
+                    "`def solve(data: dict[str, list[dict]], time_limit: int | None = None, "
+                    "show_solver_log: bool = False) -> dict:` function. Return corrected "
+                    "Python only -- no markdown fences and no explanation."
                 ),
-            },
-        ]
+            }
+        )
     else:
         messages = [
             {"role": "system", "content": system_prompt},
@@ -95,9 +111,12 @@ def direct_code_gen_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
 
     return {
         **state,
-        "report": (
-            "Could not generate solver code. "
-            "Please refine your problem description or data and try again."
+        "generated_code": "",
+        "error_context": (
+            "Direct code generation returned a response without the required "
+            "`def solve(` function. Response preview:\n"
+            f"{_preview(response)}"
         ),
-        "current_node": "reporter",
+        "current_node": "direct_code_gen",
+        "retry_count": state.get("retry_count", 0) + 1,
     }

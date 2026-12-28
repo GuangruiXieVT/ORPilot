@@ -378,3 +378,31 @@ def test_industryOR_direct_validated(llm_fixture, save_dir, difficulty, limit, s
         log.info("  Wrote aggregate metrics to %s/metrics_direct_validated.json", save_dir)
 
     assert not failures, f"{len(failures)}/{total} IndustryOR direct-validated cases failed:\n" + "\n".join(failures)
+
+
+@pytest.mark.llm
+@pytest.mark.industryOR
+def test_industryOR_ir_rag_comparison(
+    llm_fixture, save_dir, difficulty, limit, start, solver,
+    embed_api_key, embed_model, temperature,
+):
+    """Solve once per case, then generate/recompile IR with RAG disabled and enabled.
+
+    Uses direct generation without solution validation. --generate-ir is unnecessary:
+    both conditions are always run. Condition order alternates between cases.
+    Failures are asserted only after all cases and available artifacts are saved.
+    """
+    pytest.importorskip("datasets", reason="pip install 'orpilot[hf]' to run IndustryOR tests")
+
+    from orpilot.benchmark.loader_hf import load_hf_cases
+    from tests.benchmark.ir_rag_suite import run_ir_rag_suite
+
+    dataset = "CardinalOperations/IndustryOR"
+    cases = load_hf_cases(dataset, difficulty=difficulty)[start:]
+    if limit is not None:
+        cases = cases[:limit]
+    run_ir_rag_suite(
+        cases, llm_fixture, dataset=dataset, save_dir=save_dir, solver=solver,
+        embed_api_key=embed_api_key, embed_model=embed_model,
+        temperature=temperature, difficulty=difficulty,
+    )

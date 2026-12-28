@@ -186,4 +186,8 @@ def llm_fixture(temperature):
     if not api_key:
         pytest.skip("No LLM API key available (set ANTHROPIC_API_KEY, OPENAI_API_KEY, or api_key in orpilot.toml)")
 
-    return get_llm(LLMConfig(provider=provider, model=model, api_key=api_key, base_url=base_url, temperature=temperature))
+    return get_llm(LLMConfig(
+        provider=provider, model=model, api_key=api_key, base_url=base_url,
+        temperature=temperature,
+        max_tokens=int(cfg.get("max_tokens", LLMConfig().max_tokens)),
+    ))

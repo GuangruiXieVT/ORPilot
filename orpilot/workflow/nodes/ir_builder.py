@@ -193,6 +193,11 @@ def _check_hardcoded_indices(ir_dict: dict, csv_schemas: dict) -> list[str]:
 
 def _exec_submit_ir(ir_dict: dict) -> str | None:
     """Validate ir_dict. Returns None on success, error string on failure."""
+    if not isinstance(ir_dict, dict):
+        return (
+            "Rejected: ir must be a JSON object, not a string, list, or null. "
+            "Call submit_ir again with the IR object directly; do not JSON-encode it as a string."
+        )
     if "_parse_error" in ir_dict:
         return ir_dict["_parse_error"]
     if not ir_dict.get("variables"):
@@ -355,7 +360,7 @@ def ir_builder_node(state: WorkflowState, llm: BaseLLM) -> WorkflowState:
         csv_schemas=csv_schemas,
         embed_api_key=embed_api_key,
         embed_model=embed_model,
-    ) if not error_context else ""
+    ) if state.get("rag_enabled", True) and not error_context else ""
     base_payload = json.dumps(user_payload)
     user_prefix = rag_block + "\n\n" if rag_block else ""
 
@@ -424,7 +429,7 @@ def ir_builder_on_demand_node(state: WorkflowState, llm: BaseLLM) -> WorkflowSta
         csv_schemas=csv_schemas,
         embed_api_key=embed_api_key,
         embed_model=embed_model,
-    )
+    ) if state.get("rag_enabled", True) else ""
     user_content = _build_on_demand_user_content(
         user_payload=user_payload,
         generated_code=generated_code,

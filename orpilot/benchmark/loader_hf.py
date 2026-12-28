@@ -248,7 +248,7 @@ def load_nl4opt_cases(
 
 def load_nlp4lp_cases(
     dataset: str = "udell-lab/NLP4LP",
-    split: str = "test",
+    split: str = "train",
     token: str | None = None,
     offset: int = 0,
     limit: int | None = None,
@@ -269,7 +269,7 @@ def load_nlp4lp_cases(
     dataset:
         HuggingFace dataset name (default ``"udell-lab/NLP4LP"``).
     split:
-        Dataset split to load (default ``"test"``).
+        Dataset split to load (default ``"train"``, the published NLP4LP split).
     token:
         HuggingFace access token.  Falls back to the ``HF_TOKEN`` /
         ``HUGGING_FACE_HUB_TOKEN`` environment variables.

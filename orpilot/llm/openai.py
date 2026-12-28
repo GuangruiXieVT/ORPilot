@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 from pydantic import BaseModel
 
 from .base import BaseLLM, ChatResponse, ToolCall, ToolDefinition
+
+logger = logging.getLogger(__name__)
 
 # Matches <think>...</think> blocks emitted by reasoning models (e.g. deepseek-reasoner)
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -59,7 +62,11 @@ class OpenAILLM(BaseLLM):
         self._max_retries = max_retries
         self._is_reasoning = _is_reasoning_model(model)
         # Reasoning models don't support temperature — they use fixed sampling.
-        self._temperature = None if self._is_reasoning else temperature
+        self._temperature = None if self._is_reasoning or model.startswith("gpt-6-") else temperature
+        self._responses_tools = (
+            (model == "gpt-6-luna" or model.startswith("gpt-6-luna-"))
+            and self._client.base_url.host == "api.openai.com"
+        )
         # Newer OpenAI models require max_completion_tokens instead of max_tokens.
         # Third-party compatible APIs (e.g. DeepSeek) always set a base_url and
         # still expect max_tokens, so only switch when using the real OpenAI endpoint.
@@ -96,7 +103,20 @@ class OpenAILLM(BaseLLM):
             if response.usage:
                 self._add_usage(response.usage.prompt_tokens, response.usage.completion_tokens)
             content = response.choices[0].message.content or ""
-            return _strip_thinking(content) if self._is_reasoning else content
+            result = _strip_thinking(content) if self._is_reasoning else content
+            choice = response.choices[0]
+            log = logger.debug
+            if not result.strip() or choice.finish_reason == "length":
+                log = logger.warning
+            log(
+                "LLM response: model=%s finish_reason=%s prompt_tokens=%s "
+                "completion_tokens=%s max_tokens=%s answer_chars=%s",
+                self._model, choice.finish_reason,
+                response.usage.prompt_tokens if response.usage else None,
+                response.usage.completion_tokens if response.usage else None,
+                self._max_tokens, len(result),
+            )
+            return result
 
         return self._retry(_call, self._max_retries, self._timeout_exceptions, self._rate_limit_exceptions)
 
@@ -140,6 +160,8 @@ class OpenAILLM(BaseLLM):
         tools: list[ToolDefinition],
     ) -> ChatResponse:
         messages = self._sanitize_messages(messages)
+        if self._responses_tools:
+            return self._responses_chat_with_tools(messages, tools)
         openai_tools = [
             {
                 "type": "function",
@@ -185,12 +207,60 @@ class OpenAILLM(BaseLLM):
 
         return self._retry(_call, self._max_retries, self._timeout_exceptions, self._rate_limit_exceptions)
 
+    def _responses_chat_with_tools(
+        self, messages: list[dict], tools: list[ToolDefinition],
+    ) -> ChatResponse:
+        def _call():
+            response = self._client.responses.create(
+                model=self._model,
+                input=messages,
+                max_output_tokens=self._max_tokens,
+                reasoning={"effort": "medium"},
+                store=False,
+                include=["reasoning.encrypted_content"],
+                tools=[{
+                    "type": "function", "name": t.name,
+                    "description": t.description, "parameters": t.parameters,
+                    "strict": False,
+                } for t in tools],
+                tool_choice="auto",
+            )
+            if response.usage:
+                self._add_usage(response.usage.input_tokens, response.usage.output_tokens)
+            if response.status == "incomplete":
+                logger.warning(
+                    "Incomplete Responses tool answer: model=%s details=%s max_tokens=%s",
+                    self._model, response.incomplete_details, self._max_tokens,
+                )
+            calls = []
+            for item in response.output:
+                if item.type != "function_call":
+                    continue
+                try:
+                    args = json.loads(item.arguments)
+                    if not isinstance(args, dict):
+                        raise ValueError("Tool arguments must be a JSON object")
+                except (ValueError, TypeError) as exc:
+                    args = {"_parse_error": f"Invalid tool arguments: {exc}. Resubmit a complete JSON object."}
+                calls.append(ToolCall(id=item.call_id, name=item.name, arguments=args))
+            return ChatResponse(text=response.output_text, tool_calls=calls, _payload=response)
+
+        return self._retry(_call, self._max_retries, self._timeout_exceptions, self._rate_limit_exceptions)
+
     def extend_messages(
         self,
         messages: list[dict],
         response: ChatResponse,
         results: dict[str, str],
     ) -> list[dict]:
+        if self._responses_tools:
+            return list(messages) + [
+                item.model_dump(exclude_none=True) for item in response._payload.output
+            ] + [
+                {"type": "function_call_output", "call_id": tc.id,
+                 "output": results.get(tc.id, "")}
+                for tc in response.tool_calls
+            ]
         new_messages = list(messages)
         message = response._payload  # ChatCompletionMessage
 

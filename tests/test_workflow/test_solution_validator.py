@@ -287,6 +287,70 @@ class TestCheckResult:
         }
         assert _check_result(result, 1500.0) is None
 
+    @pytest.mark.parametrize("reported", [0.0, -0.0])
+    @pytest.mark.parametrize("computed", [0.0, 5e-5, -5e-5, 1e-4, -1e-4])
+    def test_zero_objective_within_absolute_tolerance(self, reported, computed):
+        result = {"computed_obj": computed, "reported_obj": reported}
+        assert _check_result(result, reported) is None
+
+    @pytest.mark.parametrize("computed", [1.00001e-4, -1.00001e-4, 100.0, -100.0])
+    def test_zero_objective_mismatch_uses_absolute_difference(self, computed):
+        result = {
+            "computed_obj": computed,
+            "reported_obj": 0.0,
+            "terms": {"cost": computed},
+        }
+        error = _check_result(result, 0.0)
+        assert error is not None
+        assert "Objective mismatch" in error
+        assert "absolute difference=" in error
+        assert "tolerance=0.0001" in error
+        assert "cost" in error
+
+    @pytest.mark.parametrize("result", [
+        {"computed_obj": 100.0},
+        {"computed_obj": 100.0, "reported_obj": None},
+    ])
+    def test_zero_objective_from_solver_is_used_when_echo_is_missing(self, result):
+        error = _check_result(result, 0.0)
+        assert error is not None
+        assert "absolute difference=100" in error
+
+    def test_explicit_zero_echo_is_preserved_without_solver_objective(self):
+        result = {"computed_obj": 100.0, "reported_obj": 0.0}
+        error = _check_result(result, None)
+        assert error is not None
+        assert "absolute difference=100" in error
+
+    @pytest.mark.parametrize("reported,computed,passed", [
+        (100.0, 101.0, True),
+        (100.0, 101.01, False),
+        (-100.0, -101.0, True),
+        (-100.0, -101.01, False),
+        (1e-6, 1.5e-6, False),
+        (-1e-6, -1.5e-6, False),
+    ])
+    def test_nonzero_objective_uses_relative_tolerance(self, reported, computed, passed):
+        result = {"computed_obj": computed, "reported_obj": reported}
+        error = _check_result(result, reported)
+        assert (error is None) == passed
+        if error is not None:
+            assert "%" in error
+            assert "absolute difference" not in error
+
+    def test_zero_objective_mismatch_and_constraint_violation_are_both_reported(self):
+        result = {
+            "computed_obj": 100.0,
+            "reported_obj": 0.0,
+            "violations": [
+                {"constraint": "capacity", "index": "A", "lhs": 15.0, "rhs": 10.0}
+            ],
+        }
+        error = _check_result(result, 0.0)
+        assert error is not None
+        assert "Objective mismatch" in error
+        assert "Constraint violations" in error
+
     def test_notes_included_in_error(self):
         result = {
             "computed_obj": 1500.0,
@@ -427,6 +491,31 @@ _IR_WRONG_CAPACITY = {
 
 
 class TestSolutionValidatorNode:
+    def test_zero_objective_mismatch_routes_back_to_code_generation(self):
+        from orpilot.workflow.edges import after_solution_validator
+
+        script = textwrap.dedent("""\
+            import json
+            with open("data.json") as f:
+                data = json.load(f)
+            print("__ORPILOT_VALIDATION__:" + json.dumps({
+                "computed_obj": 100.0,
+                "reported_obj": data["reported_obj"],
+                "terms": {"cost": 100.0},
+                "violations": [],
+            }))
+        """)
+        solution = SolutionResult(status=SolveStatus.OPTIMAL, objective_value=0.0)
+        state = _base_state(solution, UserData(raw_tables={}), {})
+
+        result = solution_validator_node(state, _make_llm(script))
+
+        assert "Objective mismatch" in result["error_context"]
+        assert "absolute difference=100" in result["error_context"]
+        assert result["validation_attempts"] == 1
+        assert result["retry_count"] == 1
+        assert after_solution_validator(result) == "direct_code_gen"
+
     def test_scenario_a_node_sets_objective_error(self):
         """Node with mocked LLM returning correct one-time-cost script detects obj mismatch."""
         llm = _make_llm(_SCENARIO_A_SCRIPT)
