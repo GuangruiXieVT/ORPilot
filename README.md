@@ -9,8 +9,10 @@ ORPilot is an open-source AI agent that turns natural-language business problems
 [![Paper](https://img.shields.io/badge/paper-working%20paper-blue.svg)](PAPER_URL)
 
 > 📄 [ORPilot: A Production-Oriented Agentic LLM-for-OR Tool for Optimization Modeling](https://arxiv.org/abs/2605.02728) — Guangrui Xie, 2026
+The data used for testing in Section 4 of this paper can be found in the release assets of v0.1.0 release.
 
-The data used for testing in the experiments section (Section 4) of this paper can be found in the release assets of v0.1.0 release.
+> 📄 [ORPilot 0.2: Improving Modeling Reliability through Solution Validation and Retrieval Augmented Generation for Intermediate Representation](https://arxiv.org/abs/2612.45556) — Guangrui Xie, 2026
+The testing results for the experiments in Section 4 of this paper can be found in the release assets of v0.2.0 release.
 
 ---
 
